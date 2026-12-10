@@ -14,8 +14,12 @@ import {
   Volume2,
   Languages,
   Users,
-  Sparkles
+  Sparkles,
+  Mic,
+  Square,
+  Loader2
 } from 'lucide-react';
+import { useVoiceInput } from './useVoiceInput';
 import { 
   SimulatedPatient, 
   SimulationSession, 
@@ -27,7 +31,8 @@ import {
   StoredSimulatedPatient,
   AgeGroup,
   AGE_GROUPS,
-  concernsOf
+  concernsOf,
+  lifeStageOf
 } from '../../types/SimulatedPatient';
 import { PatientSimulationService, PatientResponseError } from '../../services/patientSimulationService';
 import { SessionEndDetectionService } from '../../services/sessionEndDetectionService';
@@ -37,6 +42,7 @@ import { PatientRosterService } from '../../services/patientRosterService';
 import { SessionMemoryService } from '../../services/sessionMemoryService';
 import { ReturningPatientList } from './ReturningPatientList';
 import { SessionSummaryPanel } from './SessionSummaryPanel';
+import { PreSessionBriefing } from './PreSessionBriefing';
 import { SpanishProficiencyService, SpanishProficiencyResult } from '../../services/spanishProficiencyService';
 import { useAuth } from '../../contexts/AuthContext';
 import { ConversationFeedback } from '../../types/Feedback';
@@ -59,6 +65,19 @@ const detectLanguage = (text: string): 'en' | 'es' => {
   const englishHits = (text.match(englishMarkers) || []).length;
 
   return spanishHits > englishHits ? 'es' : 'en';
+};
+
+// Which language the patient should answer in. Pilot feedback 2.1c: the
+// language changed mid-session. A short counselor turn with no clear markers
+// ("Claro, sigue", "Ok", "Entiendo") used to count as English, so one brief
+// reply flipped a Spanish session to English. The session language now only
+// changes when a turn is clearly written in the other language.
+const nextSessionLanguage = (text: string, current: 'en' | 'es'): 'en' | 'es' => {
+  const spanishHits = (text.match(/[¿¡ñáéíóú]|\b(que|de|la|el|los|las|un|una|por|para|con|pero|porque|cuando|como|muy|más|mi|tu|su|yo|soy|eres|es|está|estoy|estás|sí|hola|gracias|siento|puedo|quiero|tengo|hacer|todo|nada|bien|familia|hermana|hermano)\b/gi) || []).length;
+  const englishHits = (text.match(/\b(the|and|is|are|was|were|to|of|in|it|that|this|you|i|my|me|for|with|but|not|have|has|feel|feeling|about|just|really|like|know|think|don't|i'm|it's|can't)\b/gi) || []).length;
+  if (spanishHits >= 2 && spanishHits > englishHits * 2) return 'es';
+  if (englishHits >= 2 && englishHits > spanishHits * 2) return 'en';
+  return current;
 };
 
 interface CBTSimulatorContext {
@@ -92,6 +111,20 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
   // UI state
   const [counselorInput, setCounselorInput] = useState('');
   const [isPatientTyping, setIsPatientTyping] = useState(false);
+  // True once any part of the pending draft came from the microphone.
+  const draftWasDictatedRef = useRef(false);
+  // The language the session is being held in; see nextSessionLanguage.
+  const sessionLanguageRef = useRef<'en' | 'es'>('en');
+  const voice = useVoiceInput((text) => {
+    draftWasDictatedRef.current = true;
+    setCounselorInput(prev => (prev.trim() ? `${prev.trimEnd()} ${text}` : text));
+    inputRef.current?.focus();
+  });
+  const { stop: stopVoice } = voice;
+  // Close the mic as soon as the session ends, not only when the view unmounts.
+  useEffect(() => {
+    if (!sessionActive) stopVoice();
+  }, [sessionActive, stopVoice]);
   // A failed patient reply is held here and rendered as an error, never as dialogue.
   const [patientError, setPatientError] = useState<PatientResponseError | null>(null);
   const [failedReply, setFailedReply] = useState<{
@@ -211,6 +244,7 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
   // patient can never inherit the previous patient's memories.
   const resetSessionState = (sessionStartedAt: Date) => {
     setSessionActive(true);
+    sessionLanguageRef.current = 'en';
     setSessionStartTime(sessionStartedAt);
     setSessionEndDetected(false);
     setSessionEndConfidence(null);
@@ -370,9 +404,10 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
 
     try {
       setIsPatientTyping(true);
-
-      // Simulate typing delay
-      await new Promise(resolve => setTimeout(resolve, 1000 + Math.random() * 2000));
+      // Instant replies felt robotic in the pre-pilot (feedback 2.1d), so the
+      // "typing..." indicator stays up for at least 2-4 s, measured from when
+      // the counselor sent. Time the AI already spent counts toward it.
+      const replyStartedAt = Date.now();
 
       const cbtContextString = cbtContext
         ? `The counselor is practicing CBT skills. Objective: ${cbtContext.objective}. Respond in a way that gives the counselor opportunities to practice these CBT techniques.`
@@ -393,6 +428,13 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
         additionalContext,
         language
       );
+
+      // Longer replies take a person longer to type: 2 s floor, up to 4 s.
+      const typingMs = 2000 + Math.min(2000, patientResponse.length * 10);
+      const remainingMs = typingMs - (Date.now() - replyStartedAt);
+      if (remainingMs > 0) {
+        await new Promise(resolve => setTimeout(resolve, remainingMs));
+      }
 
       const patientMessage: SimulationMessage = {
         id: `msg_${Date.now()}`,
@@ -433,13 +475,15 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
       content: counselorInput.trim(),
       senderType: 'counselor',
       timestamp: new Date(),
-      messageNumber: messages.length + 1
+      messageNumber: messages.length + 1,
+      inputMode: draftWasDictatedRef.current ? 'voice' : 'typed'
     };
 
     // Update messages
     const updatedMessages = [...messages, counselorMessage];
     setMessages(updatedMessages);
     setCounselorInput('');
+    draftWasDictatedRef.current = false;
 
     // Check for session end
     const endDetection = SessionEndDetectionService.detectSessionEnd(counselorInput);
@@ -458,12 +502,15 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
       }
     }
 
-    // Answer in whichever language the counselor just used.
-    await requestPatientReply(
-      updatedMessages,
-      counselorMessage.content,
-      detectLanguage(counselorMessage.content)
-    );
+    // Answer in the language the counselor is using, without flipping on a
+    // short or mixed turn.
+    // The first turn sets the language outright ("Hola, José" is enough).
+    const isFirstCounselorTurn = !messages.some(m => m.senderType === 'counselor');
+    const language = isFirstCounselorTurn
+      ? detectLanguage(counselorMessage.content)
+      : nextSessionLanguage(counselorMessage.content, sessionLanguageRef.current);
+    sessionLanguageRef.current = language;
+    await requestPatientReply(updatedMessages, counselorMessage.content, language);
   };
 
   // Retry the reply that failed, without re-sending the counselor's message.
@@ -560,7 +607,19 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
             currentSession.counselorId,
             'simulated_patient',
             currentPatient.culturalBackground,
-            analysisMessages
+            analysisMessages,
+            {
+              // Who the client actually is, so feedback is anchored to them
+              // rather than to a generic cultural profile (1.1A).
+              studentProfile: {
+                age: currentPatient.age,
+                gender: currentPatient.gender,
+                lifeStage: lifeStageOf(currentPatient),
+                presentingConcerns: concernsOf(currentPatient),
+                previousSessions: activeMemories.length || undefined
+              },
+              durationMinutes: Math.max(1, Math.round(sessionDuration / 60))
+            }
           );
 
           // Save analysis to Firestore
@@ -640,6 +699,8 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
   const handleKeyPress = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
+      // Wait for a dictated turn to land in the box before it can be sent.
+      if (voice.state !== 'idle') return;
       sendCounselorMessage();
     }
   };
@@ -711,7 +772,9 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
   };
 
   // Handle text-to-speech playback for accessibility
-  const handlePlayAudio = async (messageId: string, text: string, language: 'en' | 'es') => {
+  // `gender` is the simulated patient's, for their own turns; omitted for the
+  // counselor's turns so those keep the default voice.
+  const handlePlayAudio = async (messageId: string, text: string, language: 'en' | 'es', gender?: Gender) => {
     try {
       // Stop any currently playing audio
       if (audioRef.current) {
@@ -726,7 +789,7 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
         headers: {
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ text, language })
+        body: JSON.stringify({ text, language, gender })
       });
 
       if (!response.ok) {
@@ -1232,6 +1295,12 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
         ) : (
           // Chat messages
           <>
+            {/* Intake (1.2B) and, for a returning patient, last session's notes
+                (1.1B). Only while the session runs: once it ends, the new
+                summary is appended to activeMemories and shown below instead. */}
+            {sessionActive && currentPatient && (
+              <PreSessionBriefing patient={currentPatient} memories={activeMemories} />
+            )}
             {messages.map((message) => {
               const messageLang = detectLanguage(message.content);
               const translation = translationTarget
@@ -1268,7 +1337,12 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
                     <div className={`mt-2 flex flex-wrap items-center gap-2 ${message.senderType === 'counselor' ? 'justify-end' : 'justify-start'}`}>
                       {/* Audio read-aloud */}
                       <button
-                        onClick={() => handlePlayAudio(audioId, displayedText, displayedLang)}
+                        onClick={() => handlePlayAudio(
+                          audioId,
+                          displayedText,
+                          displayedLang,
+                          message.senderType === 'patient' ? currentPatient?.gender : undefined
+                        )}
                         disabled={playingAudio === audioId}
                         className="inline-flex items-center space-x-1 px-2 py-1 text-xs text-purple-600 hover:text-purple-700 hover:bg-purple-50 rounded-lg transition-colors disabled:opacity-50"
                         title="Read aloud (accessibility)"
@@ -1366,19 +1440,60 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
       {/* Input Area */}
       {sessionActive && (
         <div className="border-t border-gray-200 p-4">
+          {voice.state === 'recording' && (
+            <div className="flex items-center space-x-2 mb-2 text-sm text-red-700" role="status">
+              <span className="w-2.5 h-2.5 rounded-full bg-red-600 animate-pulse" />
+              <span>
+                Recording {Math.floor(voice.elapsedMs / 60000)}:{String(Math.floor(voice.elapsedMs / 1000) % 60).padStart(2, '0')}
+                {' '}&mdash; click the stop button when you finish speaking
+              </span>
+            </div>
+          )}
+          {voice.state === 'transcribing' && (
+            <div className="flex items-center space-x-2 mb-2 text-sm text-gray-600" role="status">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              <span>Turning your speech into text&hellip; you can review it before sending.</span>
+            </div>
+          )}
+          {voice.error && (
+            <div className="flex items-start justify-between mb-2 p-2 text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg" role="alert">
+              <span>{voice.error}</span>
+              <button onClick={voice.clearError} className="ml-2 text-red-500 hover:text-red-700" aria-label="Dismiss">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
           <div className="flex space-x-2">
             <textarea
               ref={inputRef}
               value={counselorInput}
-              onChange={(e) => setCounselorInput(e.target.value)}
+              onChange={(e) => {
+                setCounselorInput(e.target.value);
+                if (!e.target.value.trim()) draftWasDictatedRef.current = false;
+              }}
               onKeyPress={handleKeyPress}
-              placeholder={patientError ? 'Session paused \u2014 the patient could not respond' : 'Type your response as a counselor...'}
+              placeholder={patientError ? 'Session paused \u2014 the patient could not respond' : 'Type your response, or click the mic to speak it...'}
               className="flex-1 min-h-[60px] p-3 border border-gray-300 rounded-lg resize-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-black disabled:bg-gray-100 disabled:cursor-not-allowed"
               disabled={isPatientTyping || !!patientError}
             />
             <button
+              onClick={voice.state === 'recording' ? voice.stop : voice.start}
+              disabled={voice.state === 'transcribing' || (voice.state === 'idle' && (isPatientTyping || !!patientError))}
+              title={voice.state === 'recording' ? 'Stop recording' : 'Speak your response'}
+              aria-label={voice.state === 'recording' ? 'Stop recording' : 'Speak your response'}
+              className={`px-4 py-2 rounded-lg border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                voice.state === 'recording'
+                  ? 'bg-red-600 border-red-600 text-white hover:bg-red-700'
+                  : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-50'
+              }`}
+            >
+              {voice.state === 'recording' ? <Square className="w-4 h-4" />
+                : voice.state === 'transcribing' ? <Loader2 className="w-4 h-4 animate-spin" />
+                : <Mic className="w-4 h-4" />}
+            </button>
+            <button
               onClick={sendCounselorMessage}
-              disabled={!counselorInput.trim() || isPatientTyping || !!patientError}
+              disabled={!counselorInput.trim() || isPatientTyping || !!patientError || voice.state !== 'idle'}
               className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
             >
               <Send className="w-4 h-4" />
@@ -1686,24 +1801,52 @@ function generateOpeningMessage(patient: SimulatedPatient): string {
   const openings = {
     anxiety: [
       "Hi, I'm not really sure how to start this. I've been feeling really anxious lately and thought maybe talking to someone would help.",
-      "I've been having a lot of anxiety recently, especially about school. My friends said I should talk to a counselor.",
+      "I've been having a lot of anxiety recently. I figured I should finally talk to someone about it.",
       "This is my first time doing this. I guess I'm here because I can't seem to stop worrying about everything."
     ],
     depression: [
       "I don't really know what's wrong with me. I just feel... empty lately. Nothing seems to matter anymore.",
-      "My mom thinks I should talk to someone. I've been really down and can't seem to shake it off.",
+      "I've been really down lately and I can't seem to shake it off.",
       "I feel like I'm just going through the motions. Everything feels pointless right now."
     ],
     'family-conflict': [
       "I'm having a lot of problems with my family right now. We just can't seem to understand each other.",
       "Things at home are really tense. My parents have expectations that I'm struggling to meet.",
       "I love my family, but sometimes I feel like we're from completely different worlds."
+    ],
+    // These four used to fall through to "I'm dealing with some perfectionism
+    // issues" -- exactly the clinical self-labelling pilot testers flagged
+    // (feedback 2.1b). Real clients name a situation, not a diagnosis.
+    'academic-stress': [
+      "Hi. Honestly I'm kind of behind on everything right now and I don't really know where to start.",
+      "I've just had a lot going on. It's mostly work stuff, I think. It's fine, it's just a lot.",
+      "So I haven't really been keeping up, and it's starting to get to me."
+    ],
+    'identity-issues': [
+      "I don't really know how to explain why I'm here. I've just been feeling kind of... off. Like I don't fit anywhere.",
+      "This is going to sound weird, but I've been thinking about who I am a lot lately. I don't know.",
+      "Hi. I'm not sure this is the kind of thing people come in for, but I figured I'd try."
+    ],
+    'relationship-issues': [
+      "So, things with someone close to me haven't been great. I keep replaying stuff in my head.",
+      "I had kind of a big fight with someone and I can't stop thinking about it.",
+      "Hi. I guess I'm here because of a relationship thing. It's complicated."
+    ],
+    'cultural-adjustment': [
+      "Hi. I moved here not that long ago and it's been... harder than I thought, I guess.",
+      "Everything here is just different. I don't know, I thought I'd be used to it by now.",
+      "I'm not sure what to say. I'm just tired a lot, and I miss home more than I expected."
+    ],
+    perfectionism: [
+      "I've been really stressed. I redid the same thing like four times last night and it still felt wrong.",
+      "People keep telling me I'm doing fine, but it doesn't feel like it.",
+      "Hi. I don't know, I just feel like I'm always behind, even when I'm not."
     ]
   };
 
   const concern = patient.mentalHealthConcern;
   const messages = openings[concern] || [
-    `Hi, I'm ${patient.name}. I'm dealing with some ${concern.replace('-', ' ')} issues and could use some support.`
+    "Hi. I'm not totally sure how to start. Things have just been hard lately."
   ];
 
   return messages[Math.floor(Math.random() * messages.length)];

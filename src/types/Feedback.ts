@@ -73,6 +73,9 @@ export interface ConversationAnalysisContext {
   // Student context
   studentProfile?: {
     age?: number;
+    gender?: string;
+    lifeStage?: string;
+    presentingConcerns?: string[];
     previousSessions?: number;
     culturalNotes?: string[];
     preferredCommunicationStyle?: string;

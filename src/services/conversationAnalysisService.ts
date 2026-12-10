@@ -79,9 +79,6 @@ COMPREHENSIVE CONVERSATION ANALYSIS REQUEST
 
 STUDENT CULTURAL CONTEXT:
 - Cultural Background: ${context.culturalBackground}
-- Cultural Factors: ${culturalInfo?.commonFactors.join(', ') || 'General factors'}
-- Cultural Sensitivities: ${culturalInfo?.sensitivities.join(', ') || 'General sensitivities'}
-- Cultural Strengths: ${culturalInfo?.strengths.join(', ') || 'General strengths'}
 
 CONVERSATION METADATA:
 - Conversation ID: ${context.conversationId}
@@ -89,14 +86,17 @@ CONVERSATION METADATA:
 - Student Messages: ${context.conversationSummary.studentMessages}
 - Counselor Messages: ${context.conversationSummary.counselorMessages}
 - Duration: ${context.conversationSummary.conversationDuration}
-- Urgency Level: ${context.conversationSummary.urgencyLevel}
-- Main Topics: ${context.conversationSummary.mainTopics.join(', ')}
-- Emotional Progression: ${context.conversationSummary.emotionalProgression.join(' → ')}
+- Urgency Level: ${context.conversationSummary.urgencyLevel}${context.conversationSummary.mainTopics.length ? `
+- Main Topics: ${context.conversationSummary.mainTopics.join(', ')}` : ''}${context.conversationSummary.emotionalProgression.length ? `
+- Emotional Progression: ${context.conversationSummary.emotionalProgression.join(' → ')}` : ''}
 - Conversation Outcome: ${context.conversationSummary.conversationOutcome}
 
 STUDENT PROFILE:
 ${context.studentProfile ? `
 - Age: ${context.studentProfile.age || 'Not specified'}
+- Gender: ${context.studentProfile.gender || 'Not specified'}
+- Life stage: ${context.studentProfile.lifeStage || 'Not specified'}
+- Presenting concern(s): ${context.studentProfile.presentingConcerns?.join(', ') || 'Not specified'}
 - Previous Sessions: ${context.studentProfile.previousSessions || 'First session'}
 - Cultural Notes: ${context.studentProfile.culturalNotes?.join(', ') || 'None'}
 - Communication Style: ${context.studentProfile.preferredCommunicationStyle || 'Not specified'}
@@ -122,10 +122,12 @@ DETAILED ANALYSIS AREAS:
 - QUESTIONING TECHNIQUE: Quality and cultural appropriateness of questions
 - SPECIFIC MOMENTS: Point to specific message numbers with praise or constructive criticism
 
-CULTURAL CONSIDERATIONS FOR ${context.culturalBackground.toUpperCase()}:
-- Common factors: ${culturalInfo?.commonFactors.join(', ')}
-- Cultural sensitivities: ${culturalInfo?.sensitivities.join(', ')}
-- Cultural strengths: ${culturalInfo?.strengths.join(', ')}
+POSSIBLY RELEVANT CULTURAL FACTORS FOR ${context.culturalBackground.toUpperCase()} -- background knowledge only, NOT a checklist:
+- Factors that come up for some clients: ${culturalInfo?.commonFactors.join(', ')}
+- Sensitivities: ${culturalInfo?.sensitivities.join(', ')}
+- Strengths: ${culturalInfo?.strengths.join(', ')}
+Most of these will NOT apply to this client. Use one only if the client's own words in the
+conversation point to it (see CULTURAL FEEDBACK RULES).
 
 Provide specific, actionable feedback that recognizes good work AND provides clear improvement suggestions.
     `.trim();
@@ -151,11 +153,33 @@ SCORING GUIDELINES (1-10 scale):
 - 3-4: Poor - Significant cultural missteps or therapeutic concerns
 - 1-2: Very Poor - Potentially harmful or highly inappropriate
 
+CULTURAL FEEDBACK RULES (pre-pilot feedback 1.1A: the old feedback applied generic
+cultural concepts mechanically, e.g. raising "machismo" with a female client whose
+concern had nothing to do with gender roles):
+- Anchor every cultural point to THIS client's presentation: what they actually said,
+  their presenting concern, their age, gender and life stage. Each item in
+  "culturalMisses" and "goodCulturalMoments" must name the message number and the
+  client's words that make the cultural factor relevant.
+- Never fault the counselor for not raising a cultural factor the client gave no sign
+  of. If the client never brought up family, religion, immigration, gender roles or
+  identity, the counselor was not wrong to stay with what the client did bring.
+- Gender-role concepts (machismo, marianismo and the like) apply only when the
+  client's own words are about gender expectations -- and must fit the client's
+  gender.
+- Do not describe the client in terms of cultural generalizations ("as a Latina,
+  she likely values familismo"). Talk about this person.
+- Following the client's lead, staying with their concern, and not projecting
+  culture onto them is good cultural practice, and can be praised as such.
+- If there were no clear cultural moments, it is correct to return empty
+  "culturalMisses" and "goodCulturalMoments" lists. Do not invent any.
+- Judge cultural sensitivity on how the counselor responded to what was there, not
+  on how many cultural topics were covered.
+
 FEEDBACK STYLE:
 - Be constructive but honest
 - Point out specific excellent moments and explain why they worked
 - Identify specific problematic moments and suggest better approaches
-- Provide cultural context for your suggestions
+- Provide cultural context for your suggestions only where it is relevant to this client (see rules above)
 - Focus on patterns across the conversation, not isolated incidents
 
 OUTPUT FORMAT:
@@ -329,7 +353,11 @@ Be thorough, fair, and focused on helping counselors improve their cultural comp
     counselorId: string,
     studentId: string,
     culturalBackground: CulturalBackground,
-    messages: Array<{ content: string; senderType: 'student' | 'counselor' | 'ai' }>
+    messages: Array<{ content: string; senderType: 'student' | 'counselor' | 'ai' }>,
+    details: {
+      studentProfile?: ConversationAnalysisContext['studentProfile'];
+      durationMinutes?: number;
+    } = {}
   ): Promise<Omit<ConversationFeedback, 'id' | 'analyzedAt'>> {
     const context: ConversationAnalysisContext = {
       conversationId,
@@ -349,12 +377,20 @@ Be thorough, fair, and focused on helping counselors improve their cultural comp
         counselorMessages: messages.filter(m => m.senderType === 'counselor').length,
         aiMessages: messages.filter(m => m.senderType === 'ai').length,
         conversationStarted: new Date(Date.now() - messages.length * 60 * 60 * 1000),
-        conversationDuration: `${Math.floor(messages.length / 2)} hours`,
-        mainTopics: ['Depression', 'Family relationships', 'Cultural conflict'],
-        emotionalProgression: ['Distressed', 'Opening up', 'More hopeful'],
+        // These were hard-coded to "Depression, Family relationships, Cultural
+        // conflict" and "N hours" for every session, so the analyst was told
+        // each conversation was about family and cultural conflict -- one cause
+        // of the irrelevant cultural feedback in the pre-pilot (1.1A). Leave
+        // them empty rather than make them up; the transcript speaks for itself.
+        conversationDuration: details.durationMinutes !== undefined
+          ? `${details.durationMinutes} minutes`
+          : 'Not recorded',
+        mainTopics: [],
+        emotionalProgression: [],
         urgencyLevel: 'medium',
         conversationOutcome: 'ongoing'
-      }
+      },
+      studentProfile: details.studentProfile
     };
 
     return this.analyzeFullConversation(context);

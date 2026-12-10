@@ -15,9 +15,19 @@ const VOICE_BY_LANGUAGE: Record<Language, Voice> = {
   es: 'nova'     // Same voice handles Spanish well with natural accent
 };
 
+// A simulated patient reads aloud in a voice that matches their gender, so a
+// male patient no longer speaks in the female default. All of these voices
+// handle Spanish as well as English.
+type SpeakerGender = 'male' | 'female' | 'non-binary';
+const VOICE_BY_GENDER: Record<SpeakerGender, Voice> = {
+  male: 'onyx',
+  female: 'nova',
+  'non-binary': 'alloy'
+};
+
 export async function POST(request: NextRequest) {
   try {
-    const { text, language } = await request.json();
+    const { text, language, gender } = await request.json();
 
     if (!text) {
       return NextResponse.json(
@@ -38,7 +48,9 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const selectedVoice = VOICE_BY_LANGUAGE[lang];
+    // No gender (real-patient chat, the counselor's own turns) keeps the old default.
+    const selectedVoice =
+      VOICE_BY_GENDER[gender as SpeakerGender] ?? VOICE_BY_LANGUAGE[lang];
 
     // Generate audio using OpenAI's TTS API
     const mp3 = await openai.audio.speech.create({

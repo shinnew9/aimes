@@ -50,6 +50,41 @@ export interface SimulatedPatient {
   emotionalExpression: 'open' | 'reserved' | 'selective';
   trustLevel: 'high' | 'medium' | 'low'; // How quickly they open up
   culturalFactors: string[]; // Specific cultural elements affecting their case
+  // Concrete ways this patient talks in session (indirectness, deflection...).
+  // Optional because patients saved before it existed do not have it.
+  conversationalHabits?: string[];
+  // Which languages this patient actually speaks, and how well. Optional for
+  // patients saved before it existed; read it through `languageBackgroundOf`.
+  languageBackground?: LanguageBackground;
+  // Shown on the intake card. Only set when there is a real, specific note to
+  // show; the generic one-line backstory is kept out of the card.
+  intakeNotes?: string;
+  // How the client came to counseling ("A friend suggested it").
+  referralSource?: string;
+}
+
+// Pre-pilot feedback 2.1c: non-Latino patients answered in fluent Spanish just
+// because the counselor wrote in Spanish, and every Latino patient spoke the
+// same textbook Spanish. Latino/Hispanic patients now get one of three
+// acculturation profiles; everyone else speaks English only.
+export type LanguageBackground =
+  | 'spanish-dominant'   // Spanish first; English functional but simpler
+  | 'bilingual'          // Comfortable in both, code-switches
+  | 'english-dominant'   // US-raised; Spanish from home, less fluent
+  | 'english-only';
+
+export const LANGUAGE_BACKGROUND_LABELS: Record<LanguageBackground, string> = {
+  'spanish-dominant': 'Spanish (first language), English',
+  'bilingual': 'Spanish and English (bilingual)',
+  'english-dominant': 'English (first language), some Spanish from home',
+  'english-only': 'English'
+};
+
+export function languageBackgroundOf(patient: SimulatedPatient): LanguageBackground {
+  if (patient.languageBackground) return patient.languageBackground;
+  // Saved before the field existed: keep the old behaviour for Latino patients
+  // (fluent in both) rather than suddenly making them English-only.
+  return patient.culturalBackground === 'latino-hispanic' ? 'bilingual' : 'english-only';
 }
 
 // --- Session memory ---------------------------------------------------------
@@ -115,6 +150,9 @@ export interface SimulationMessage {
   messageNumber: number;
   emotionalTone?: string;
   culturalReferences?: string[];
+  // Counselor turns only: whether the turn was dictated (and possibly edited)
+  // or typed, so voice and text sessions can be compared in the pilot data.
+  inputMode?: 'typed' | 'voice';
 }
 
 export interface SessionAnalysisResults {
@@ -196,6 +234,29 @@ export const PERSONALITY_TRAITS = [
   'skeptical', 'optimistic', 'pessimistic', 'resilient', 'sensitive'
 ] as const;
 
+// Pre-pilot feedback 2.1a: patients were too forthcoming and too agreeable.
+// Each patient gets one GUARDED habit (how they avoid the real issue) and one
+// more from either list, so no two patients dodge in quite the same way.
+// Assigned per patient, not by culture, so indirectness is not a stereotype.
+export const GUARDED_HABITS = [
+  'hints at the real problem instead of naming it, and waits to see if the counselor picks up on it',
+  'downplays things ("it\'s not a big deal", "other people have it worse")',
+  'gives short answers until a question really lands',
+  'changes the subject when something gets too personal',
+  'deflects with a joke or a laugh when things get heavy',
+  'is polite and agreeable on the surface but does not really commit to anything',
+  'answers a different, easier question than the one that was asked'
+] as const;
+
+export const OTHER_HABITS = [
+  'asks the counselor what they think instead of answering',
+  'gets a little defensive if they feel judged or told what to do',
+  'goes into small details about events and skips over how they felt',
+  'says "I don\'t know" when they actually do, then says more if given a moment',
+  'checks whether the counselor really gets it before saying more',
+  'second-guesses what they just said ("or maybe I\'m overreacting")'
+] as const;
+
 export const COMMUNICATION_STYLES = {
   direct: 'Speaks openly and directly about feelings and problems',
   indirect: 'Uses subtle hints and expects counselor to read between lines',
@@ -229,6 +290,18 @@ export function concernsOf(patient: SimulatedPatient): MentalHealthConcern[] {
  * not leave 18-26.
  */
 export function lifeStageOf(patient: SimulatedPatient): string {
+  const stage = baseLifeStage(patient);
+  // A 26-year-old "working adult" whose reason for visit is academic stress
+  // read as a contradiction on the intake card. Someone that age with school
+  // pressure is most plausibly a graduate student.
+  if (concernsOf(patient).includes('academic-stress')) {
+    if (stage === 'working adult') return 'graduate student';
+    if (stage === 'adult') return 'adult returning to school';
+  }
+  return stage;
+}
+
+function baseLifeStage(patient: SimulatedPatient): string {
   const group = patient.ageGroup;
   if (group === 'adolescent') return 'high-school student';
   if (group === 'young-adult') return 'college student';
