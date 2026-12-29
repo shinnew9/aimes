@@ -1,7 +1,7 @@
 // Firebase initialization and configuration
 import { initializeApp } from 'firebase/app';
 import { getAuth, connectAuthEmulator } from 'firebase/auth';
-import { getFirestore, connectFirestoreEmulator, enableNetwork, disableNetwork } from 'firebase/firestore';
+import { getFirestore, initializeFirestore, connectFirestoreEmulator, enableNetwork, disableNetwork } from 'firebase/firestore';
 import { getStorage, connectStorageEmulator } from 'firebase/storage';
 import { ENV } from '../config/env';
 
@@ -10,7 +10,19 @@ const app = initializeApp(ENV.FIREBASE_CONFIG);
 
 // Initialize Firebase services
 export const auth = getAuth(app);
-export const db = getFirestore(app);
+// Firestore rejects any write containing an `undefined` field, and generated
+// patients routinely leave optional fields (ageGroup, intakeNotes, ...) unset --
+// which made patient and session saves fail. Skip undefined fields instead.
+// initializeFirestore throws if Firestore was already set up with other options
+// (e.g. an open tab during a hot reload), so fall back to the existing instance.
+const initDb = () => {
+  try {
+    return initializeFirestore(app, { ignoreUndefinedProperties: true });
+  } catch {
+    return getFirestore(app);
+  }
+};
+export const db = initDb();
 export const storage = getStorage(app);
 
 // Development emulators (if running locally)
