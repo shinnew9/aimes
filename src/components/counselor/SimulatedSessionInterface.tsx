@@ -95,6 +95,9 @@ interface SimulatedSessionInterfaceProps {
 /** Causes a retry can plausibly clear. A retired model or an empty account cannot. */
 const RETRYABLE_FAILURES = ['rate_limited', 'network', 'empty_reply', 'unknown'];
 
+// Seconds the patient's opening line waits so the counselor can read the intake.
+const OPENING_DELAY_SECONDS = 10;
+
 // Plain-language reasons a saved session got no feedback. Mirrors the checks in
 // SessionEndDetectionService.validateSessionForAnalysis plus the 6-message floor.
 function feedbackGapReasons(messages: SimulationMessage[]): string[] {
@@ -133,6 +136,11 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
   // UI state
   const [counselorInput, setCounselorInput] = useState('');
   const [isPatientTyping, setIsPatientTyping] = useState(false);
+  // The patient's opening line is held back for a few seconds so the counselor
+  // can read the intake card first (pilot meeting, Dec 16). While it is pending
+  // the counselor can draft a reply but not send it.
+  const [pendingOpening, setPendingOpening] = useState<SimulationMessage | null>(null);
+  const [openingCountdown, setOpeningCountdown] = useState(0);
   // True once any part of the pending draft came from the microphone.
   const draftWasDictatedRef = useRef(false);
   // The language the session is being held in; see nextSessionLanguage.
@@ -269,6 +277,29 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
 
   // Reset the per-session continuity state. Shared by both entry points so a new
   // patient can never inherit the previous patient's memories.
+  const deliverOpening = useCallback(() => {
+    setPendingOpening(prev => {
+      if (prev) setMessages([{ ...prev, timestamp: new Date() }]);
+      return null;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!pendingOpening) return;
+    if (openingCountdown <= 0) {
+      deliverOpening();
+      return;
+    }
+    const tick = setTimeout(() => setOpeningCountdown(c => c - 1), 1000);
+    return () => clearTimeout(tick);
+  }, [pendingOpening, openingCountdown, deliverOpening]);
+
+  const holdOpening = (opening: SimulationMessage) => {
+    setMessages([]);
+    setPendingOpening(opening);
+    setOpeningCountdown(OPENING_DELAY_SECONDS);
+  };
+
   const resetSessionState = (sessionStartedAt: Date) => {
     setSessionActive(true);
     sessionLanguageRef.current = 'en';
@@ -323,7 +354,7 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
       setCurrentPatient(patient);
       setStoredPatientId(stored.id);
       setActiveMemories(stored.memories);
-      setMessages([openingMessage]);
+      holdOpening(openingMessage);
       resetSessionState(new Date());
 
       console.log('Resumed training with patient:', patient.name,
@@ -393,7 +424,7 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
       setCurrentPatient(patient);
       setStoredPatientId(newStoredPatientId);
       setActiveMemories([]);
-      setMessages([openingMessage]);
+      holdOpening(openingMessage);
       resetSessionState(new Date());
 
       console.log('Started new training session with patient:', patient.name);
@@ -408,6 +439,7 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
     setSessionActive(false);
     setCurrentSession(null);
     setCurrentPatient(null);
+    setPendingOpening(null);
     setMessages([]);
     setStoredPatientId(null);
     setActiveMemories([]);
@@ -495,7 +527,7 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
 
   // Send counselor message
   const sendCounselorMessage = async () => {
-    if (!counselorInput.trim() || !currentSession || !currentPatient) return;
+    if (!counselorInput.trim() || !currentSession || !currentPatient || pendingOpening) return;
 
     const messageId = `msg_${Date.now()}`;
     const counselorMessage: SimulationMessage = {
@@ -573,6 +605,7 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
       setSessionActive(false);
       setSaveError(null);
       setFeedbackSkipped(null);
+      setPendingOpening(null);
       setIsSaving(true);
       
       const sessionSummary = SessionEndDetectionService.generateSessionSummary(messages);
@@ -734,6 +767,7 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
     setSessionSummary(null);
     setFeedbackSkipped(null);
     setSaveError(null);
+    setPendingOpening(null);
   };
 
   // Handle key press
@@ -1422,6 +1456,22 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
               );
             })}
 
+            {/* Opening line held back while the counselor reads the intake. */}
+            {sessionActive && pendingOpening && (
+              <div className="flex items-center justify-between gap-3 p-3 rounded-lg border border-blue-200 bg-blue-50 text-sm text-blue-900" role="status">
+                <span>
+                  Take a moment to read the intake above. {currentPatient?.name} will begin in{' '}
+                  <span className="font-semibold tabular-nums">{openingCountdown}s</span>.
+                </span>
+                <button
+                  onClick={deliverOpening}
+                  className="flex-shrink-0 px-3 py-1.5 bg-white border border-blue-300 text-blue-700 rounded-md hover:bg-blue-100 transition-colors"
+                >
+                  I&apos;m ready
+                </button>
+              </div>
+            )}
+
             {/* Typing indicator */}
             {isPatientTyping && (
               <div className="flex justify-start">
@@ -1549,7 +1599,7 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
             </button>
             <button
               onClick={sendCounselorMessage}
-              disabled={!counselorInput.trim() || isPatientTyping || !!patientError || voice.state !== 'idle'}
+              disabled={!counselorInput.trim() || isPatientTyping || !!pendingOpening || !!patientError || voice.state !== 'idle'}
               className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
             >
               <Send className="w-4 h-4" />
