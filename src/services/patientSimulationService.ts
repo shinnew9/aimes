@@ -191,10 +191,15 @@ export class PatientSimulationService {
     const concern = selectedConcerns[0];
 
     // Age group takes precedence; ageRange remains supported for callers that
-    // still pass one.
-    const ageRange: [number, number] = options.ageGroup
-      ? AGE_GROUPS[options.ageGroup].range
-      : options.ageRange || [18, 25];
+    // still pass one. With neither, draw a group at random -- the selection
+    // screen promises "a random age", and the old fallback of [18, 25] meant a
+    // random patient was always a young adult.
+    const ageGroups = Object.keys(AGE_GROUPS) as AgeGroup[];
+    const ageGroup: AgeGroup | undefined = options.ageGroup
+      ?? (options.ageRange ? undefined : ageGroups[Math.floor(Math.random() * ageGroups.length)]);
+    const ageRange: [number, number] = ageGroup
+      ? AGE_GROUPS[ageGroup].range
+      : options.ageRange!;
     const age = Math.floor(Math.random() * (ageRange[1] - ageRange[0] + 1)) + ageRange[0];
 
     // Generate personality traits
@@ -202,7 +207,7 @@ export class PatientSimulationService {
     const selectedTraits = this.shuffleArray([...PERSONALITY_TRAITS])
       .slice(0, numTraits);
 
-    const backstory = this.generateBackstory(culturalBackground, gender, age, concern, options.ageGroup);
+    const backstory = this.generateBackstory(culturalBackground, gender, age, concern, ageGroup);
 
     const patient: SimulatedPatient = {
       id: `sim_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
@@ -212,16 +217,16 @@ export class PatientSimulationService {
       age,
       mentalHealthConcern: concern,
       mentalHealthConcerns: selectedConcerns,
-      ageGroup: options.ageGroup,
+      ageGroup: ageGroup,
       personalityTraits: selectedTraits,
       backstory,
-      intakeNotes: this.hasWrittenBackstory(culturalBackground, concern, age, options.ageGroup) ? backstory : undefined,
-      referralSource: this.pickReferralSource(age, options.ageGroup, concern),
+      intakeNotes: this.hasWrittenBackstory(culturalBackground, concern, age, ageGroup) ? backstory : undefined,
+      referralSource: this.pickReferralSource(age, ageGroup, concern),
       // Three is what fits on an intake card and is realistic for one visit.
       // The primary concern's goals come first.
       sessionGoals: Array.from(new Set(
         selectedConcerns.flatMap(c => this.generateSessionGoals(c))
-          .map(goal => this.fitGoalToLifeStage(goal, age, options.ageGroup, selectedConcerns))
+          .map(goal => this.fitGoalToLifeStage(goal, age, ageGroup, selectedConcerns))
       )).slice(0, 3),
       communicationStyle: this.getCommunicationStyle(culturalBackground),
       emotionalExpression: this.getEmotionalExpression(culturalBackground, selectedTraits),

@@ -95,6 +95,28 @@ interface SimulatedSessionInterfaceProps {
 /** Causes a retry can plausibly clear. A retired model or an empty account cannot. */
 const RETRYABLE_FAILURES = ['rate_limited', 'network', 'empty_reply', 'unknown'];
 
+// Plain-language reasons a saved session got no feedback. Mirrors the checks in
+// SessionEndDetectionService.validateSessionForAnalysis plus the 6-message floor.
+function feedbackGapReasons(messages: SimulationMessage[]): string[] {
+  const counselor = messages.filter(m => m.senderType === 'counselor');
+  const patient = messages.filter(m => m.senderType === 'patient');
+  const reasons: string[] = [];
+  if (messages.length < 6) {
+    reasons.push(`Feedback needs at least 6 messages in total. This session has ${messages.length}.`);
+  }
+  if (counselor.length < 3) {
+    reasons.push(`Feedback needs at least 3 of your replies. You wrote ${counselor.length}.`);
+  }
+  if (counselor.length / Math.max(patient.length, 1) > 2) {
+    reasons.push('You wrote more than twice as many messages as the client. Leave room for the client to talk.');
+  }
+  const avg = counselor.reduce((sum, m) => sum + m.content.length, 0) / Math.max(counselor.length, 1);
+  if (counselor.length > 0 && avg < 50) {
+    reasons.push(`Your replies averaged ${Math.round(avg)} characters. Feedback needs replies of about 50 characters or more on average.`);
+  }
+  return reasons.length ? reasons : ['The session did not meet the minimum for feedback.'];
+}
+
 export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps> = ({
   cbtContext,
   onSessionComplete,
@@ -143,6 +165,11 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
   const [spanishScore, setSpanishScore] = useState<SpanishProficiencyResult | null>(null);
   const [showAnalysis, setShowAnalysis] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  // Why a saved session got no feedback (too short, etc.), shown in plain words
+  // instead of only in the console -- otherwise it looks like nothing was saved.
+  const [feedbackSkipped, setFeedbackSkipped] = useState<string[] | null>(null);
+  // A failed save keeps the conversation on screen so it can be saved again.
+  const [saveError, setSaveError] = useState<string | null>(null);
   
   // Generation options and selection state
   const [generationOptions, setGenerationOptions] = useState<PatientGenerationOptions>({});
@@ -256,6 +283,8 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
     inFlightTranslations.current.clear();
     setPendingTranslations(0);
     setAnalysisResults(null);
+    setFeedbackSkipped(null);
+    setSaveError(null);
     setShowAnalysis(false);
     setSessionSummary(null);
     setPatientError(null);
@@ -536,8 +565,14 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
       return;
     }
 
+    // Set once the session record is in Firestore. Anything that fails after
+    // that point must not offer "save again", or the session is stored twice.
+    let saved = false;
+
     try {
       setSessionActive(false);
+      setSaveError(null);
+      setFeedbackSkipped(null);
       setIsSaving(true);
       
       const sessionSummary = SessionEndDetectionService.generateSessionSummary(messages);
@@ -556,6 +591,7 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
       console.log('Saving training session...');
       const savedSessionId = await TrainingSessionService.saveTrainingSession(completedSession);
       completedSession.id = savedSessionId;
+      saved = true;
 
       // Distil the session into the record the NEXT session will be built on.
       // Only worth doing if the counselor actually said something -- a session
@@ -659,6 +695,7 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
         }
       } else {
         console.log('Session too short for analysis:', sessionValidation.issues);
+        setFeedbackSkipped(feedbackGapReasons(messages));
       }
 
       onSessionComplete?.(completedSession);
@@ -668,7 +705,9 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
       
     } catch (error) {
       console.error('Failed to end training session:', error);
-      alert('Failed to save training session: ' + (error instanceof Error ? error.message : 'Unknown error'));
+      if (!saved) {
+        setSaveError(error instanceof Error ? error.message : 'Unknown error');
+      }
     } finally {
       setIsSaving(false);
       console.log('endTrainingSession finished');
@@ -693,6 +732,8 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
     setStoredPatientId(null);
     setActiveMemories([]);
     setSessionSummary(null);
+    setFeedbackSkipped(null);
+    setSaveError(null);
   };
 
   // Handle key press
@@ -1125,20 +1166,10 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
 
             {/* Mental Health Concern Selection */}
             <div className="mb-8">
-              <div className="flex items-baseline justify-between mb-1">
-                <h4 className="text-lg font-semibold text-gray-900">Mental Health Concerns</h4>
-                {(selectedOptions.concerns?.length ?? 0) > 0 && (
-                  <button
-                    onClick={() => setSelectedOptions(prev => ({ ...prev, concerns: [], concern: undefined }))}
-                    className="text-sm text-blue-600 hover:text-blue-700"
-                  >
-                    Clear
-                  </button>
-                )}
-              </div>
+              <h4 className="text-lg font-semibold text-gray-900 mb-1">Mental Health Concerns</h4>
               <p className="text-sm text-gray-600 mb-4">
                 Select as many as apply. The first one you pick is what the patient came in for;
-                the rest surface only if you make room for them. Select none for a random concern.
+                the rest surface only if you make room for them. Random picks one concern for you.
               </p>
               <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
                 {[
@@ -1183,6 +1214,18 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
                     </button>
                   );
                 })}
+                {/* Random clears every pick: with no concern chosen the
+                    generator draws one at random. Also replaces the old "Clear". */}
+                <button
+                  onClick={() => setSelectedOptions(prev => ({ ...prev, concerns: [], concern: undefined }))}
+                  className={`p-3 border-2 rounded-lg text-sm font-medium transition-all ${
+                    (selectedOptions.concerns?.length ?? 0) === 0
+                      ? 'border-blue-500 bg-blue-50 text-blue-700'
+                      : 'border-gray-200 hover:border-gray-300 text-gray-700'
+                  }`}
+                >
+                  🎲 Random
+                </button>
               </div>
             </div>
 
@@ -1190,7 +1233,7 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
             <div className="mb-8">
               <h4 className="text-lg font-semibold text-gray-900 mb-1">Age Group</h4>
               <p className="text-sm text-gray-600 mb-4">
-                An exact age is drawn from the group you pick. Select none for a random age.
+                An exact age is drawn from the group you pick. Random picks from any age group.
               </p>
               <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
                 {(Object.keys(AGE_GROUPS) as AgeGroup[]).map((key) => {
@@ -1217,6 +1260,19 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
                     </button>
                   );
                 })}
+                {/* Same "Random" option the other sections have; no group means
+                    the generator draws one from all five. */}
+                <button
+                  onClick={() => setSelectedOptions(prev => ({ ...prev, ageRange: undefined, ageGroup: undefined }))}
+                  className={`p-3 border-2 rounded-lg text-sm font-medium transition-all ${
+                    !selectedOptions.ageGroup
+                      ? 'border-blue-500 bg-blue-50 text-blue-700'
+                      : 'border-gray-200 hover:border-gray-300 text-gray-700'
+                  }`}
+                >
+                  🎲 Random
+                  <span className="block text-xs font-normal opacity-70">any age</span>
+                </button>
               </div>
             </div>
 
@@ -1512,7 +1568,7 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
                 {isSaving ? 'Saving Training Session...' :
                  isSummarising ? 'Writing the summary for next session...' :
                  isAnalyzing ? 'Analyzing Session...' :
-                 'Training Session Completed'}
+                 'Training Session Saved'}
               </span>
               {(isSaving || isAnalyzing || isSummarising) && (
                 <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-green-600"></div>
@@ -1538,6 +1594,51 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
               )}
             </div>
           </div>
+          {feedbackSkipped && !isSaving && (
+            <div className="mt-3 flex items-start space-x-2 text-sm text-gray-700">
+              <Info className="w-4 h-4 mt-0.5 flex-shrink-0 text-blue-600" />
+              <div>
+                <p>This session was saved, but no feedback was generated because:</p>
+                <ul className="list-disc ml-5 mt-1 space-y-0.5">
+                  {feedbackSkipped.map(reason => <li key={reason}>{reason}</li>)}
+                </ul>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Save failed: the conversation stays on screen and can be saved again. */}
+      {!sessionActive && currentSession && saveError && currentSession.sessionOutcome !== 'completed' && (
+        <div className="p-4 border-t border-red-200 bg-red-50" role="alert">
+          <div className="flex items-center justify-between flex-wrap gap-3">
+            <div className="flex items-center space-x-2">
+              <AlertTriangle className="w-5 h-5 text-red-600" />
+              <span className="text-red-800 font-medium">Couldn&apos;t save this session</span>
+            </div>
+            <div className="flex space-x-2">
+              <button
+                onClick={() => { setSaveError(null); setSessionActive(true); }}
+                disabled={isSaving}
+                className="flex items-center space-x-2 px-3 py-2 text-sm bg-white border border-gray-300 rounded-md hover:bg-gray-50 disabled:opacity-50 transition-colors"
+              >
+                <RotateCcw className="w-4 h-4" />
+                <span>Back to session</span>
+              </button>
+              <button
+                onClick={endTrainingSession}
+                disabled={isSaving}
+                className="flex items-center space-x-2 px-3 py-2 text-sm bg-red-600 text-white rounded-md hover:bg-red-700 disabled:opacity-50 transition-colors"
+              >
+                {isSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+                <span>{isSaving ? 'Saving...' : 'Try saving again'}</span>
+              </button>
+            </div>
+          </div>
+          <p className="mt-2 text-sm text-red-800">
+            Your conversation is still here and hasn&apos;t been lost. Check your internet connection and try again.
+            If it keeps failing, please let the research team know.
+          </p>
         </div>
       )}
 
