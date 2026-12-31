@@ -145,8 +145,23 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
   const draftWasDictatedRef = useRef(false);
   // The language the session is being held in; see nextSessionLanguage.
   const sessionLanguageRef = useRef<'en' | 'es'>('en');
-  const voice = useVoiceInput((text) => {
+  // Conversation mode (meeting, Dec 16): the mic listens on its own, a pause
+  // sends the turn, and the patient's reply is read aloud -- no clicking.
+  const [conversationMode, setConversationMode] = useState(false);
+  // Set when the counselor stops a conversation-mode turn to edit it; listening
+  // resumes once that draft is sent or cleared.
+  const [holdAutoListen, setHoldAutoListen] = useState(false);
+  // Last patient message that conversation mode has read aloud (or chose not
+  // to). The mic only reopens once that message's audio has stopped, so it
+  // never records the patient's own voice.
+  const autoPlayStartedRef = useRef<string | null>(null);
+  const autoSendRef = useRef<(text: string) => void>(() => {});
+  const voice = useVoiceInput((text, reason) => {
     draftWasDictatedRef.current = true;
+    if (reason === 'auto') {
+      autoSendRef.current(text);
+      return;
+    }
     setCounselorInput(prev => (prev.trim() ? `${prev.trimEnd()} ${text}` : text));
     inputRef.current?.focus();
   });
@@ -526,14 +541,15 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
   };
 
   // Send counselor message
-  const sendCounselorMessage = async () => {
-    if (!counselorInput.trim() || !currentSession || !currentPatient || pendingOpening) return;
+  const sendCounselorMessage = async (spokenText?: string) => {
+    const text = (spokenText ?? counselorInput).trim();
+    if (!text || !sessionActive || !currentSession || !currentPatient || pendingOpening) return;
 
     const messageId = `msg_${Date.now()}`;
     const counselorMessage: SimulationMessage = {
       id: messageId,
       sessionId: currentSession.id,
-      content: counselorInput.trim(),
+      content: text,
       senderType: 'counselor',
       timestamp: new Date(),
       messageNumber: messages.length + 1,
@@ -543,11 +559,12 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
     // Update messages
     const updatedMessages = [...messages, counselorMessage];
     setMessages(updatedMessages);
-    setCounselorInput('');
+    if (spokenText === undefined) setCounselorInput('');
     draftWasDictatedRef.current = false;
+    setHoldAutoListen(false);
 
     // Check for session end
-    const endDetection = SessionEndDetectionService.detectSessionEnd(counselorInput);
+    const endDetection = SessionEndDetectionService.detectSessionEnd(text);
     if (endDetection.isSessionEnd) {
       setSessionEndDetected(true);
       setSessionEndConfidence(endDetection.confidence);
@@ -849,7 +866,15 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
   // Handle text-to-speech playback for accessibility
   // `gender` is the simulated patient's, for their own turns; omitted for the
   // counselor's turns so those keep the default voice.
-  const handlePlayAudio = async (messageId: string, text: string, language: 'en' | 'es', gender?: Gender) => {
+  const handlePlayAudio = async (
+    messageId: string,
+    text: string,
+    language: 'en' | 'es',
+    gender?: Gender,
+    // Conversation mode: no pop-ups on failure, and a callback when playback is over.
+    options: { quiet?: boolean; onDone?: () => void } = {}
+  ) => {
+    const { quiet = false, onDone } = options;
     try {
       // Stop any currently playing audio
       if (audioRef.current) {
@@ -882,21 +907,97 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
         setPlayingAudio(null);
         URL.revokeObjectURL(audioUrl);
         audioRef.current = null;
+        onDone?.();
       };
 
       audio.onerror = () => {
         setPlayingAudio(null);
         URL.revokeObjectURL(audioUrl);
         audioRef.current = null;
-        alert('Failed to play audio. Please try again.');
+        if (!quiet) alert('Failed to play audio. Please try again.');
+        onDone?.();
       };
 
       await audio.play();
     } catch (error) {
       console.error('Audio playback error:', error);
       setPlayingAudio(null);
-      alert('Failed to generate audio. Please try again.');
+      if (!quiet) alert('Failed to generate audio. Please try again.');
+      onDone?.();
     }
+  };
+
+  // ---- Conversation mode -------------------------------------------------
+  autoSendRef.current = (text: string) => { void sendCounselorMessage(text); };
+
+  const lastMessage = messages[messages.length - 1];
+  const lastPatientMessage = lastMessage?.senderType === 'patient' ? lastMessage : undefined;
+  // When a translation is on, give it a few seconds to arrive before falling
+  // back to reading the original aloud.
+  const [translationWaitOver, setTranslationWaitOver] = useState<string | null>(null);
+
+  // Read each new patient message aloud, the same way the Listen button does.
+  useEffect(() => {
+    if (!conversationMode || !sessionActive || !lastPatientMessage) return;
+    const msg = lastPatientMessage;
+    if (autoPlayStartedRef.current === msg.id) return;
+    const originalLang = detectLanguage(msg.content);
+    let text = msg.content;
+    let lang = originalLang;
+    let audioId = msg.id;
+    if (translationTarget && translationTarget !== originalLang) {
+      const translated = translations[`${msg.id}:${translationTarget}`];
+      if (translated) {
+        text = translated;
+        lang = translationTarget;
+        audioId = `${msg.id}-${translationTarget}`;
+      } else if (translationWaitOver !== msg.id) {
+        const timer = setTimeout(() => setTranslationWaitOver(msg.id), 4000);
+        return () => clearTimeout(timer);
+      }
+    }
+    autoPlayStartedRef.current = msg.id;
+    void handlePlayAudio(audioId, text, lang, currentPatient?.gender, { quiet: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conversationMode, sessionActive, lastPatientMessage?.id, translations, translationTarget, translationWaitOver]);
+
+  // Open the mic whenever it is the counselor's turn and the patient has
+  // finished speaking.
+  const canAutoListen =
+    conversationMode && sessionActive && !holdAutoListen && !pendingOpening &&
+    !isPatientTyping && !patientError && playingAudio === null &&
+    voice.state === 'idle' && !voice.error && !counselorInput.trim() &&
+    !!lastPatientMessage && autoPlayStartedRef.current === lastPatientMessage.id;
+  useEffect(() => {
+    if (canAutoListen) void voice.start({ autoStop: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canAutoListen]);
+
+  // An edited draft that has been sent or cleared lets listening resume.
+  useEffect(() => {
+    if (holdAutoListen && voice.state === 'idle' && !counselorInput.trim()) {
+      setHoldAutoListen(false);
+    }
+  }, [holdAutoListen, voice.state, counselorInput]);
+
+  // Stop listening and keep what was said as an editable draft.
+  const stopAndEdit = () => {
+    setHoldAutoListen(true);
+    voice.stop('manual');
+  };
+
+  const toggleConversationMode = () => {
+    const next = !conversationMode;
+    if (next) {
+      // Don't replay a message that is already on screen.
+      if (lastPatientMessage) autoPlayStartedRef.current = lastPatientMessage.id;
+      setHoldAutoListen(false);
+    } else if (voice.state === 'recording') {
+      // Keep anything said as a draft; a recording with no speech is just dropped.
+      if (voice.heardSpeech()) voice.stop('manual');
+      else voice.discard();
+    }
+    setConversationMode(next);
   };
 
   // Format duration
@@ -1546,7 +1647,84 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
       {/* Input Area */}
       {sessionActive && (
         <div className="border-t border-gray-200 p-4">
-          {voice.state === 'recording' && (
+          <div className="flex justify-end mb-2">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={conversationMode}
+              onClick={toggleConversationMode}
+              title="Talk hands-free: the mic listens on its own, a short pause sends your turn, and the patient's reply is read aloud."
+              className="inline-flex items-center space-x-2 text-sm text-gray-700"
+            >
+              {/* Sized inline so the switch never collapses onto its label. */}
+              <span
+                aria-hidden="true"
+                style={{
+                  position: 'relative', display: 'inline-block', flexShrink: 0,
+                  width: 36, height: 20, borderRadius: 10,
+                  background: conversationMode ? '#2563eb' : '#d1d5db',
+                  transition: 'background 0.15s'
+                }}
+              >
+                <span
+                  style={{
+                    position: 'absolute', top: 2, left: conversationMode ? 18 : 2,
+                    width: 16, height: 16, borderRadius: 8, background: '#fff',
+                    boxShadow: '0 1px 2px rgba(0,0,0,0.25)', transition: 'left 0.15s'
+                  }}
+                />
+              </span>
+              <span>Conversation mode</span>
+            </button>
+          </div>
+          {conversationMode && voice.state === 'recording' && voice.autoSendInMs === null && (
+            <div className="flex items-center justify-between mb-2 text-sm text-red-700" role="status">
+              <span className="flex items-center space-x-2">
+                <span className="inline-flex items-end space-x-0.5 h-3.5" aria-hidden="true">
+                  {[0, 1, 2, 3].map(i => (
+                    <span
+                      key={i}
+                      className={`w-0.5 rounded-sm bg-red-600 ${voice.hearingSpeech ? 'animate-pulse h-3.5' : 'h-1'}`}
+                      style={{ animationDelay: `${i * 0.15}s` }}
+                    />
+                  ))}
+                </span>
+                <span>Listening &mdash; just talk. Pause for a moment when you&apos;re done.</span>
+              </span>
+              <button onClick={stopAndEdit} className="ml-2 text-xs text-red-700 underline hover:text-red-800">
+                Stop and edit
+              </button>
+            </div>
+          )}
+          {conversationMode && voice.state === 'recording' && voice.autoSendInMs !== null && (
+            <div className="mb-2 text-sm text-blue-700" role="status">
+              <div className="flex items-center justify-between">
+                <span>Sending in {Math.max(1, Math.ceil(voice.autoSendInMs / 1000))}s&hellip; keep talking to continue</span>
+                <button onClick={stopAndEdit} className="ml-2 inline-flex items-center text-xs text-blue-700 underline hover:text-blue-800">
+                  <X className="w-3.5 h-3.5 mr-0.5" />Don&apos;t send yet &mdash; let me edit
+                </button>
+              </div>
+              <div className="h-1 mt-1 bg-blue-100 rounded overflow-hidden">
+                <div
+                  className="h-full bg-blue-600 transition-all duration-100"
+                  style={{ width: `${Math.min(100, (1 - voice.autoSendInMs / 1000) * 100)}%` }}
+                />
+              </div>
+            </div>
+          )}
+          {conversationMode && playingAudio !== null && voice.state === 'idle' && (
+            <div className="flex items-center space-x-2 mb-2 text-sm text-gray-600" role="status">
+              <Volume2 className="w-4 h-4" />
+              <span>{currentPatient?.name} is speaking &mdash; the mic turns back on when {currentPatient?.name} finishes.</span>
+            </div>
+          )}
+          {conversationMode && holdAutoListen && voice.state === 'idle' && (
+            <div className="flex items-center space-x-2 mb-2 text-sm text-gray-600" role="status">
+              <Info className="w-4 h-4" />
+              <span>Conversation mode is paused while you edit. Send or clear your message to keep going.</span>
+            </div>
+          )}
+          {!conversationMode && voice.state === 'recording' && (
             <div className="flex items-center space-x-2 mb-2 text-sm text-red-700" role="status">
               <span className="w-2.5 h-2.5 rounded-full bg-red-600 animate-pulse" />
               <span>
@@ -1558,7 +1736,11 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
           {voice.state === 'transcribing' && (
             <div className="flex items-center space-x-2 mb-2 text-sm text-gray-600" role="status">
               <Loader2 className="w-4 h-4 animate-spin" />
-              <span>Turning your speech into text&hellip; you can review it before sending.</span>
+              <span>
+                {conversationMode && !holdAutoListen
+                  ? 'Sending what you said\u2026'
+                  : 'Turning your speech into text\u2026 you can review it before sending.'}
+              </span>
             </div>
           )}
           {voice.error && (
@@ -1578,12 +1760,18 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
                 if (!e.target.value.trim()) draftWasDictatedRef.current = false;
               }}
               onKeyPress={handleKeyPress}
-              placeholder={patientError ? 'Session paused \u2014 the patient could not respond' : 'Type your response, or click the mic to speak it...'}
+              placeholder={patientError ? 'Session paused \u2014 the patient could not respond'
+                : conversationMode && voice.state === 'recording' ? 'Listening...'
+                : 'Type your response, or click the mic to speak it...'}
               className="flex-1 min-h-[60px] p-3 border border-gray-300 rounded-lg resize-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-black disabled:bg-gray-100 disabled:cursor-not-allowed"
               disabled={isPatientTyping || !!patientError}
             />
             <button
-              onClick={voice.state === 'recording' ? voice.stop : voice.start}
+              onClick={() => {
+                if (voice.state !== 'recording') return void voice.start();
+                if (conversationMode) stopAndEdit();
+                else voice.stop();
+              }}
               disabled={voice.state === 'transcribing' || (voice.state === 'idle' && (isPatientTyping || !!patientError))}
               title={voice.state === 'recording' ? 'Stop recording' : 'Speak your response'}
               aria-label={voice.state === 'recording' ? 'Stop recording' : 'Speak your response'}
@@ -1598,7 +1786,7 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
                 : <Mic className="w-4 h-4" />}
             </button>
             <button
-              onClick={sendCounselorMessage}
+              onClick={() => sendCounselorMessage()}
               disabled={!counselorInput.trim() || isPatientTyping || !!pendingOpening || !!patientError || voice.state !== 'idle'}
               className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
             >
