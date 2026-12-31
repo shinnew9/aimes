@@ -16,6 +16,7 @@ import {
   Users,
   Sparkles,
   Mic,
+  MicOff,
   Square,
   Loader2
 } from 'lucide-react';
@@ -151,6 +152,9 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
   // Set when the counselor stops a conversation-mode turn to edit it; listening
   // resumes once that draft is sent or cleared.
   const [holdAutoListen, setHoldAutoListen] = useState(false);
+  // Conversation mode only: the counselor muted the mic, like on a call. The
+  // patient's replies still play, but the mic stays off until unmuted.
+  const [micMuted, setMicMuted] = useState(false);
   // Last patient message that conversation mode has read aloud (or chose not
   // to). The mic only reopens once that message's audio has stopped, so it
   // never records the patient's own voice.
@@ -964,7 +968,7 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
   // Open the mic whenever it is the counselor's turn and the patient has
   // finished speaking.
   const canAutoListen =
-    conversationMode && sessionActive && !holdAutoListen && !pendingOpening &&
+    conversationMode && sessionActive && !micMuted && !holdAutoListen && !pendingOpening &&
     !isPatientTyping && !patientError && playingAudio === null &&
     voice.state === 'idle' && !voice.error && !counselorInput.trim() &&
     !!lastPatientMessage && autoPlayStartedRef.current === lastPatientMessage.id;
@@ -986,6 +990,15 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
     voice.stop('manual');
   };
 
+  // Mute keeps anything already said as a draft; unmute resumes listening.
+  const toggleMute = () => {
+    if (!micMuted && voice.state === 'recording') {
+      if (voice.heardSpeech()) voice.stop('manual');
+      else voice.discard();
+    }
+    setMicMuted(!micMuted);
+  };
+
   const toggleConversationMode = () => {
     const next = !conversationMode;
     if (next) {
@@ -997,6 +1010,7 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
       if (voice.heardSpeech()) voice.stop('manual');
       else voice.discard();
     }
+    setMicMuted(false);
     setConversationMode(next);
   };
 
@@ -1691,9 +1705,6 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
                 </span>
                 <span>Listening &mdash; just talk. Pause for a moment when you&apos;re done.</span>
               </span>
-              <button onClick={stopAndEdit} className="ml-2 text-xs text-red-700 underline hover:text-red-800">
-                Stop and edit
-              </button>
             </div>
           )}
           {conversationMode && voice.state === 'recording' && voice.autoSendInMs !== null && (
@@ -1718,7 +1729,13 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
               <span>{currentPatient?.name} is speaking &mdash; the mic turns back on when {currentPatient?.name} finishes.</span>
             </div>
           )}
-          {conversationMode && holdAutoListen && voice.state === 'idle' && (
+          {conversationMode && micMuted && (
+            <div className="flex items-center space-x-2 mb-2 text-sm text-red-700" role="status">
+              <MicOff className="w-4 h-4" />
+              <span>Mic muted &mdash; {currentPatient?.name} can&apos;t hear you. Click the mic to unmute, or type a reply.</span>
+            </div>
+          )}
+          {conversationMode && !micMuted && holdAutoListen && voice.state === 'idle' && (
             <div className="flex items-center space-x-2 mb-2 text-sm text-gray-600" role="status">
               <Info className="w-4 h-4" />
               <span>Conversation mode is paused while you edit. Send or clear your message to keep going.</span>
@@ -1761,6 +1778,7 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
               }}
               onKeyPress={handleKeyPress}
               placeholder={patientError ? 'Session paused \u2014 the patient could not respond'
+                : conversationMode && micMuted ? 'Type your response, or click the mic to unmute...'
                 : conversationMode && voice.state === 'recording' ? 'Listening...'
                 : 'Type your response, or click the mic to speak it...'}
               className="flex-1 min-h-[60px] p-3 border border-gray-300 rounded-lg resize-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-black disabled:bg-gray-100 disabled:cursor-not-allowed"
@@ -1768,20 +1786,38 @@ export const SimulatedSessionInterface: React.FC<SimulatedSessionInterfaceProps>
             />
             <button
               onClick={() => {
+                if (conversationMode) return toggleMute();
                 if (voice.state !== 'recording') return void voice.start();
-                if (conversationMode) stopAndEdit();
-                else voice.stop();
+                voice.stop();
               }}
-              disabled={voice.state === 'transcribing' || (voice.state === 'idle' && (isPatientTyping || !!patientError))}
-              title={voice.state === 'recording' ? 'Stop recording' : 'Speak your response'}
-              aria-label={voice.state === 'recording' ? 'Stop recording' : 'Speak your response'}
-              className={`px-4 py-2 rounded-lg border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
-                voice.state === 'recording'
-                  ? 'bg-red-600 border-red-600 text-white hover:bg-red-700'
-                  : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-50'
+              disabled={conversationMode
+                ? voice.state === 'transcribing'
+                : voice.state === 'transcribing' || (voice.state === 'idle' && (isPatientTyping || !!patientError))}
+              title={conversationMode
+                ? (micMuted ? 'Unmute the mic' : 'Mute the mic')
+                : voice.state === 'recording' ? 'Stop recording' : 'Speak your response'}
+              aria-label={conversationMode
+                ? (micMuted ? 'Unmute the mic' : 'Mute the mic')
+                : voice.state === 'recording' ? 'Stop recording' : 'Speak your response'}
+              aria-pressed={conversationMode ? micMuted : undefined}
+              className={`px-3 py-2 min-w-[52px] rounded-lg border transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex flex-col items-center justify-center ${
+                conversationMode
+                  ? micMuted
+                    ? 'bg-red-50 border-red-300 text-red-700 hover:bg-red-100'
+                    : 'bg-white border-gray-300 text-gray-800 hover:bg-gray-50'
+                  : voice.state === 'recording'
+                    ? 'bg-red-600 border-red-600 text-white hover:bg-red-700'
+                    : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-50'
               }`}
             >
-              {voice.state === 'recording' ? <Square className="w-4 h-4" />
+              {conversationMode ? (
+                voice.state === 'transcribing' ? <Loader2 className="w-4 h-4 animate-spin" /> : (
+                  <>
+                    {micMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                    <span className="text-[11px] leading-tight mt-0.5">{micMuted ? 'Unmute' : 'Mute'}</span>
+                  </>
+                )
+              ) : voice.state === 'recording' ? <Square className="w-4 h-4" />
                 : voice.state === 'transcribing' ? <Loader2 className="w-4 h-4 animate-spin" />
                 : <Mic className="w-4 h-4" />}
             </button>
